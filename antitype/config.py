@@ -77,6 +77,13 @@ class SafetyConfig:
 
 
 @dataclass(frozen=True)
+class HandsConfig:
+    # false = conversation only: no ComputerUseWorker, no desktop controller / kill-switch, and the
+    # brain gets none of the tools that drive the hands (look_at_screen, redirect/pause/resume_task).
+    enabled: bool = True
+
+
+@dataclass(frozen=True)
 class MetricsConfig:
     # JSON Lines file for AgentSession latency/interruption metrics (no audio/text content).
     # Relative paths resolve against the config dir. Empty string disables the file.
@@ -93,6 +100,7 @@ class AntitypeConfig:
     ui: UiConfig
     safety: SafetyConfig
     metrics: MetricsConfig = field(default_factory=MetricsConfig)
+    hands: HandsConfig = field(default_factory=HandsConfig)
     base_dir: Path = field(default_factory=lambda: Path.cwd())
     config_path: Path = field(default_factory=lambda: Path("antitype.toml"))
 
@@ -194,6 +202,7 @@ def load_config(
         ui=_build_section(UiConfig, "ui", raw.get("ui", {})),
         safety=_build_section(SafetyConfig, "safety", raw.get("safety", {})),
         metrics=_build_section(MetricsConfig, "metrics", raw.get("metrics", {})),
+        hands=_build_section(HandsConfig, "hands", raw.get("hands", {})),
         base_dir=base_dir,
         config_path=resolved_cfg.resolve(),
     )

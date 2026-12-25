@@ -44,3 +44,8 @@ blocked_apps = ["1Password", "Keychain Access"]
 [metrics]
 # AgentSession latency/interruption metrics as JSON Lines (timings only, no audio/text). "" = off.
 jsonl_path = "data/metrics.jsonl"
+
+[hands]
+# false = conversation only: no desktop controller, kill-switch or computer-use worker, and the brain
+# gets no hand tools (look_at_screen / redirect_task / pause_task / resume_task).
+enabled = true

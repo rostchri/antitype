@@ -24,6 +24,17 @@ logger = logging.getLogger("antitype.cli")
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
+_DEFAULT_GREETING = "I'm the clone. And I'll start with my task on this computer now."
+_CONVERSATION_GREETING = "Hi, I'm here. What would you like to talk about?"
+
+
+def _resolve_greeting(cfg: AntitypeConfig, greeting: str) -> str:
+    """The stock greeting announces desktop work; swap it when `[hands] enabled = false`."""
+    if not cfg.hands.enabled and greeting == _DEFAULT_GREETING:
+        return _CONVERSATION_GREETING
+    return greeting
+
+
 @dataclass
 class _SpawnOptions:
     task: str
@@ -290,29 +301,32 @@ def _cmd_onboard(config_path: Path | None = None) -> int:
         else:
             _warn(f"{label} cache", f"UNKNOWN ({model_id})")
 
-    try:
-        from antitype.hands.desktop import MacDesktopController
+    if not cfg.hands.enabled:
+        _ok("macOS permissions", "SKIPPED ([hands] enabled = false)")
+    else:
+        try:
+            from antitype.hands.desktop import MacDesktopController
 
-        perms = MacDesktopController.permission_status()
-        for key, title in (
-            ("accessibility", "macOS Accessibility"),
-            ("screen_recording", "macOS Screen Recording"),
-            ("input_monitoring", "macOS Input Monitoring"),
-        ):
-            if perms.get(key, False):
-                _ok(title, "GRANTED")
-            else:
-                _warn(title, "NOT GRANTED")
-        if not all(perms.values()):
-            print(
-                "\nAction needed for desktop control & Cmd+Shift+Esc kill-switch:\n"
-                "  System Settings -> Privacy & Security -> enable your Terminal/IDE under:\n"
-                "    1. Screen & System Audio Recording\n"
-                "    2. Accessibility\n"
-                "    3. Input Monitoring (for global Cmd+Shift+Esc kill-switch)"
-            )
-    except Exception as exc:
-        _warn("macOS permissions", f"check skipped ({exc})")
+            perms = MacDesktopController.permission_status()
+            for key, title in (
+                ("accessibility", "macOS Accessibility"),
+                ("screen_recording", "macOS Screen Recording"),
+                ("input_monitoring", "macOS Input Monitoring"),
+            ):
+                if perms.get(key, False):
+                    _ok(title, "GRANTED")
+                else:
+                    _warn(title, "NOT GRANTED")
+            if not all(perms.values()):
+                print(
+                    "\nAction needed for desktop control & Cmd+Shift+Esc kill-switch:\n"
+                    "  System Settings -> Privacy & Security -> enable your Terminal/IDE under:\n"
+                    "    1. Screen & System Audio Recording\n"
+                    "    2. Accessibility\n"
+                    "    3. Input Monitoring (for global Cmd+Shift+Esc kill-switch)"
+                )
+        except Exception as exc:
+            _warn("macOS permissions", f"check skipped ({exc})")
 
     print(f"\nSummary: {failures} failed, {warnings} warning(s).")
     if failures:
@@ -443,7 +457,8 @@ def handle_remote_control(
             return "resumed"
         return None
     if action == "halt":
-        desktop.halt()
+        if desktop is not None:
+            desktop.halt()
         if status == "halted":
             return None
         bus.halt()
@@ -547,13 +562,14 @@ def _make_spawn_entrypoint(cfg: AntitypeConfig, opts: _SpawnOptions):
         from livekit.plugins import anam, silero
 
         from antitype.brain import (
+            DEFAULT_CONVERSATION_PERSONA,
             AntitypeAgent,
+            AntitypeConversationAgent,
             build_brain_llm,
             load_persona,
             run_proactive_updates,
         )
         from antitype.bus import InMemoryTaskBus
-        from antitype.hands import ComputerUseWorker, MacDesktopController, QuartzKillSwitch
         from antitype.stt import MlxWhisperSTT
         from antitype.voice import QwenLiveKitTTS, wrap_livekit_tts
 
@@ -579,7 +595,9 @@ def _make_spawn_entrypoint(cfg: AntitypeConfig, opts: _SpawnOptions):
         hands_task: asyncio.Task[None] | None = None
         grace_task: asyncio.Task[None] | None = None
         session: AgentSession | None = None
-        killswitch: QuartzKillSwitch | None = None
+        killswitch: Any = None
+        desktop: Any = None
+        hands_enabled = cfg.hands.enabled
         anam_api_key = ""
         connected = False
 
@@ -591,11 +609,18 @@ def _make_spawn_entrypoint(cfg: AntitypeConfig, opts: _SpawnOptions):
 
             await ctx.connect()
             connected = True
-            bus = InMemoryTaskBus(task=opts.task, status="running", last_step="Starting task")
+            if hands_enabled:
+                bus = InMemoryTaskBus(task=opts.task, status="running", last_step="Starting task")
 
-            desktop = MacDesktopController(blocked_apps=cfg.safety.blocked_apps)
-            killswitch = QuartzKillSwitch(on_trigger=lambda: (desktop.halt(), bus.halt()))
-            killswitch.start()
+                # Imported only here: with [hands] enabled = false no desktop/Quartz code is loaded.
+                from antitype.hands import ComputerUseWorker, MacDesktopController, QuartzKillSwitch
+
+                desktop = MacDesktopController(blocked_apps=cfg.safety.blocked_apps)
+                killswitch = QuartzKillSwitch(on_trigger=lambda: (desktop.halt(), bus.halt()))
+                killswitch.start()
+            else:
+                logger.info("Hands disabled ([hands] enabled = false): conversation only, no desktop control.")
+                bus = InMemoryTaskBus(task="", status="idle", last_step="")
 
             async def _forward_bus_events() -> None:
                 async for ev in bus.events():
@@ -677,13 +702,23 @@ def _make_spawn_entrypoint(cfg: AntitypeConfig, opts: _SpawnOptions):
                     return
                 raise
 
-            await session.start(
-                room=ctx.room,
-                agent=AntitypeAgent(
+            if hands_enabled:
+                brain_agent: Any = AntitypeAgent(
                     bus=bus,
                     desktop=desktop,
                     instructions=load_persona(cfg.resolve_path("data/persona.md")),
-                ),
+                )
+            else:
+                brain_agent = AntitypeConversationAgent(
+                    instructions=load_persona(
+                        cfg.resolve_path("data/persona_conversation.md"),
+                        default=DEFAULT_CONVERSATION_PERSONA,
+                    ),
+                )
+
+            await session.start(
+                room=ctx.room,
+                agent=brain_agent,
                 room_options=room_io.RoomOptions(close_on_disconnect=False),
             )
 
@@ -796,7 +831,7 @@ def _make_spawn_entrypoint(cfg: AntitypeConfig, opts: _SpawnOptions):
                 allow_interruptions=False,
             )
 
-            if not opts.no_hands:
+            if hands_enabled and not opts.no_hands:
                 proactive_task = asyncio.create_task(
                     run_proactive_updates(
                         bus=bus,
@@ -955,8 +990,11 @@ def _cmd_spawn(
     config_path: Path | None = None,
 ) -> int:
     cfg = load_config(config_path)
+    greeting = _resolve_greeting(cfg, greeting)
 
-    errors, warnings = run_preflight(cfg, snap_avatar=snap_avatar, no_hands=no_hands)
+    errors, warnings = run_preflight(
+        cfg, snap_avatar=snap_avatar, no_hands=no_hands or not cfg.hands.enabled
+    )
     for w in warnings:
         logger.warning("Preflight: %s", w)
     if errors:
@@ -1242,7 +1280,7 @@ def _build_parser() -> argparse.ArgumentParser:
     spawn_p.add_argument("--countdown", type=int, default=3, help="Countdown seconds for --snap-avatar (default: 3).")
     spawn_p.add_argument(
         "--greeting",
-        default="I'm the clone. And I'll start with my task on this computer now.",
+        default=_DEFAULT_GREETING,
         help="Opening line spoken by the clone when spawned.",
     )
     return parser

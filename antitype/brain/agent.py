@@ -35,12 +35,22 @@ Voice & style rules:
 """
 
 
-def load_persona(path: Path = Path("data/persona.md")) -> str:
+DEFAULT_CONVERSATION_PERSONA = """You are Antitype, the user's live digital clone, talking with them on a relaxed video call.
+
+Voice & style rules:
+- Speak naturally, casually, and directly in first person ("I")—like a sharp, relaxed version of the user.
+- In this session you only talk: you have no access to any computer, screen, apps or files, and you are not carrying out any task. Never claim to be doing, checking or looking at anything; if asked to do something on a computer, say plainly that you cannot do that in this conversation.
+- Keep EVERY reply punchy: 1 to 2 short spoken sentences maximum. Never use markdown, bullet points, asterisks, emojis, or long lists.
+- Speak in natural, conversational English.
+"""
+
+
+def load_persona(path: Path = Path("data/persona.md"), *, default: str = DEFAULT_PERSONA) -> str:
     if path.is_file():
         text = path.read_text(encoding="utf-8").strip()
         if text:
             return text
-    return DEFAULT_PERSONA
+    return default
 
 
 def build_brain_llm(cfg: AnthropicConfig) -> lk_anthropic.LLM:
@@ -179,6 +189,13 @@ class AntitypeAgent(Agent):
         self._bus.emit("task_resumed")
         logger.info("[Brain Tool] resume_task")
         return "Resumed."
+
+
+class AntitypeConversationAgent(Agent):
+    """Pure conversation partner for `[hands] enabled = false`: no tools, no task-state injection."""
+
+    def __init__(self, *, instructions: str | None = None) -> None:
+        super().__init__(instructions=instructions or DEFAULT_CONVERSATION_PERSONA)
 
 
 _PROACTIVE_EVENTS = frozenset({"task_done", "task_blocked", "task_halted", "task_error"})
