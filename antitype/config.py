@@ -25,6 +25,13 @@ class LiveKitConfig:
     # empty -- an empty name means automatic dispatch into EVERY new room of the server.
     agent_name: str = "antitype"
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.agent_name, str) or not self.agent_name.strip():
+            raise ValueError(
+                "[livekit].agent_name must be a non-empty string "
+                "(empty = automatic dispatch into every room)."
+            )
+
 
 @dataclass(frozen=True)
 class AnthropicConfig:
@@ -81,6 +88,13 @@ class HandsConfig:
     # false = conversation only: no ComputerUseWorker, no desktop controller / kill-switch, and the
     # brain gets none of the tools that drive the hands (look_at_screen, redirect/pause/resume_task).
     enabled: bool = True
+
+    def __post_init__(self) -> None:
+        # fail closed: "false" (string), 0, ... must not silently leave computer-use switched on
+        if not isinstance(self.enabled, bool):
+            raise ValueError(
+                f"[hands].enabled must be a boolean (true/false), got {self.enabled!r}."
+            )
 
 
 @dataclass(frozen=True)
@@ -146,6 +160,16 @@ def _build_section(cls: type[_T], section: str, values: dict[str, Any]) -> _T:
     return cls(**{k: v for k, v in values.items() if k in known})
 
 
+def _build_hands_section(values: dict[str, Any]) -> HandsConfig:
+    # A typo here ("enable = false") would otherwise only warn and leave computer-use ON.
+    if not isinstance(values, dict):
+        raise ValueError(f"[hands] must be a table, got {values!r}.")
+    unknown = set(values) - {f.name for f in fields(HandsConfig)}
+    if unknown:
+        raise ValueError(f"Unknown key(s) in [hands]: {', '.join(sorted(unknown))}.")
+    return HandsConfig(**values)
+
+
 def load_dotenv_file(path: Path = Path(".env")) -> None:
     """Load KEY=VALUE pairs from .env without overriding existing environment variables."""
     if not path.is_file():
@@ -188,13 +212,8 @@ def load_config(
     resolved_dotenv = dotenv_path if dotenv_path is not None else (base_dir / ".env")
     load_dotenv_file(resolved_dotenv)
     raw = tomllib.loads(resolved_cfg.read_text(encoding="utf-8"))
-    livekit = _build_section(LiveKitConfig, "livekit", raw.get("livekit", {}))
-    if not str(livekit.agent_name).strip():
-        raise ValueError(
-            "[livekit].agent_name must not be empty (empty = automatic dispatch into every room)."
-        )
     return AntitypeConfig(
-        livekit=livekit,
+        livekit=_build_section(LiveKitConfig, "livekit", raw.get("livekit", {})),
         anthropic=_build_section(AnthropicConfig, "anthropic", raw.get("anthropic", {})),
         voice=_build_section(VoiceConfig, "voice", raw.get("voice", {})),
         stt=_build_section(SttConfig, "stt", raw.get("stt", {})),
@@ -202,7 +221,7 @@ def load_config(
         ui=_build_section(UiConfig, "ui", raw.get("ui", {})),
         safety=_build_section(SafetyConfig, "safety", raw.get("safety", {})),
         metrics=_build_section(MetricsConfig, "metrics", raw.get("metrics", {})),
-        hands=_build_section(HandsConfig, "hands", raw.get("hands", {})),
+        hands=_build_hands_section(raw.get("hands", {})),
         base_dir=base_dir,
         config_path=resolved_cfg.resolve(),
     )

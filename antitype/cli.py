@@ -28,17 +28,15 @@ _DEFAULT_GREETING = "I'm the clone. And I'll start with my task on this computer
 _CONVERSATION_GREETING = "Hi, I'm here. What would you like to talk about?"
 
 
-def _resolve_greeting(cfg: AntitypeConfig, greeting: str) -> str:
-    """The stock greeting announces desktop work; swap it when `[hands] enabled = false`."""
-    if not cfg.hands.enabled and greeting == _DEFAULT_GREETING:
-        return _CONVERSATION_GREETING
-    return greeting
+def _resolve_greeting(greeting: str | None, *, hands_on: bool) -> str:
+    """Explicit --greeting wins; the stock greeting announces desktop work, so it needs hands."""
+    return greeting or (_DEFAULT_GREETING if hands_on else _CONVERSATION_GREETING)
 
 
 @dataclass
 class _SpawnOptions:
     task: str
-    no_hands: bool
+    no_hands: bool  # single source of truth for "hands off": [hands] enabled = false OR --no-hands
     max_steps: int
     greeting: str
     avatar_id: str
@@ -47,7 +45,7 @@ class _SpawnOptions:
     prewarmed_vad: Any = None
     stt_prewarmed: bool = False
     # Exact LiveKit room this process serves (set by _cmd_spawn). Jobs for any other room are
-    # refused. Empty = fall back to cfg.livekit.room_name.
+    # refused. Empty only in tests (falls back to cfg.livekit.room_name).
     room_name: str = ""
 
 
@@ -208,6 +206,32 @@ def run_preflight(
     return errors, warnings
 
 
+def _check_macos_permissions(_ok, _warn) -> None:
+    try:
+        from antitype.hands.desktop import MacDesktopController
+
+        perms = MacDesktopController.permission_status()
+        for key, title in (
+            ("accessibility", "macOS Accessibility"),
+            ("screen_recording", "macOS Screen Recording"),
+            ("input_monitoring", "macOS Input Monitoring"),
+        ):
+            if perms.get(key, False):
+                _ok(title, "GRANTED")
+            else:
+                _warn(title, "NOT GRANTED")
+        if not all(perms.values()):
+            print(
+                "\nAction needed for desktop control & Cmd+Shift+Esc kill-switch:\n"
+                "  System Settings -> Privacy & Security -> enable your Terminal/IDE under:\n"
+                "    1. Screen & System Audio Recording\n"
+                "    2. Accessibility\n"
+                "    3. Input Monitoring (for global Cmd+Shift+Esc kill-switch)"
+            )
+    except Exception as exc:
+        _warn("macOS permissions", f"check skipped ({exc})")
+
+
 def _cmd_onboard(config_path: Path | None = None) -> int:
     resolved_cfg = resolve_config_path(config_path)
     print("=== Antitype Onboarding Check ===")
@@ -301,32 +325,10 @@ def _cmd_onboard(config_path: Path | None = None) -> int:
         else:
             _warn(f"{label} cache", f"UNKNOWN ({model_id})")
 
-    if not cfg.hands.enabled:
-        _ok("macOS permissions", "SKIPPED ([hands] enabled = false)")
+    if cfg.hands.enabled:
+        _check_macos_permissions(_ok, _warn)
     else:
-        try:
-            from antitype.hands.desktop import MacDesktopController
-
-            perms = MacDesktopController.permission_status()
-            for key, title in (
-                ("accessibility", "macOS Accessibility"),
-                ("screen_recording", "macOS Screen Recording"),
-                ("input_monitoring", "macOS Input Monitoring"),
-            ):
-                if perms.get(key, False):
-                    _ok(title, "GRANTED")
-                else:
-                    _warn(title, "NOT GRANTED")
-            if not all(perms.values()):
-                print(
-                    "\nAction needed for desktop control & Cmd+Shift+Esc kill-switch:\n"
-                    "  System Settings -> Privacy & Security -> enable your Terminal/IDE under:\n"
-                    "    1. Screen & System Audio Recording\n"
-                    "    2. Accessibility\n"
-                    "    3. Input Monitoring (for global Cmd+Shift+Esc kill-switch)"
-                )
-        except Exception as exc:
-            _warn("macOS permissions", f"check skipped ({exc})")
+        _ok("macOS permissions", "SKIPPED ([hands] enabled = false)")
 
     print(f"\nSummary: {failures} failed, {warnings} warning(s).")
     if failures:
@@ -496,8 +498,18 @@ def _build_anam_persona_config(cfg: AntitypeConfig, *, avatar_id: str):
     )
 
 
-def _expected_room(cfg: AntitypeConfig, opts: _SpawnOptions) -> str:
-    return opts.room_name or cfg.livekit.room_name
+def _room_allowed(cfg: AntitypeConfig, opts: _SpawnOptions, room: str) -> bool:
+    """True only for the exact room this process serves; empty names never match."""
+    return bool(room) and room == (opts.room_name or cfg.livekit.room_name)
+
+
+def _warn_foreign_room(cfg: AntitypeConfig, opts: _SpawnOptions, room: str, *, action: str) -> None:
+    logger.warning(
+        "%s job for room %r: this Antitype serves only room %r.",
+        action,
+        room,
+        opts.room_name or cfg.livekit.room_name,
+    )
 
 
 def _job_room_name(job_like: Any) -> str:
@@ -518,21 +530,48 @@ def _make_job_request_handler(cfg: AntitypeConfig, opts: _SpawnOptions):
     """
 
     async def _on_request(req) -> None:
-        expected = _expected_room(cfg, opts)
         room = _job_room_name(req)
-        if room != expected:
-            logger.warning(
-                "Rejecting job %s for room %r (agent_name=%r): this Antitype serves only room %r.",
-                getattr(req, "id", "?"),
-                room,
-                getattr(req, "agent_name", ""),
-                expected,
-            )
+        if not _room_allowed(cfg, opts, room):
+            _warn_foreign_room(cfg, opts, room, action="Rejecting")
             await req.reject()
             return
         await req.accept()
 
     return _on_request
+
+
+def _start_desktop(cfg: AntitypeConfig, bus: Any) -> tuple[Any, Any]:
+    """Desktop controller + Cmd+Shift+Esc kill-switch. antitype.hands is imported only here, so it is
+    never loaded (no Quartz/AppKit) when hands are off."""
+    from antitype.hands import MacDesktopController, QuartzKillSwitch
+
+    desktop = MacDesktopController(blocked_apps=cfg.safety.blocked_apps)
+    killswitch = QuartzKillSwitch(on_trigger=lambda: (desktop.halt(), bus.halt()))
+    killswitch.start()
+    return desktop, killswitch
+
+
+def _make_brain_agent(cfg: AntitypeConfig, bus: Any, desktop: Any, *, hands_on: bool) -> Any:
+    """Tool-carrying AntitypeAgent with hands; plain conversation partner (no tools) without."""
+    from antitype.brain import (
+        DEFAULT_CONVERSATION_PERSONA,
+        AntitypeAgent,
+        AntitypeConversationAgent,
+        load_persona,
+    )
+
+    if hands_on:
+        return AntitypeAgent(
+            bus=bus,
+            desktop=desktop,
+            instructions=load_persona(cfg.resolve_path("data/persona.md")),
+        )
+    return AntitypeConversationAgent(
+        instructions=load_persona(
+            cfg.resolve_path("data/persona_conversation.md"),
+            default=DEFAULT_CONVERSATION_PERSONA,
+        ),
+    )
 
 
 def _make_spawn_entrypoint(cfg: AntitypeConfig, opts: _SpawnOptions):
@@ -541,13 +580,8 @@ def _make_spawn_entrypoint(cfg: AntitypeConfig, opts: _SpawnOptions):
         # Room guard FIRST: a job for any room other than ours must not start anything
         # (Anam avatar = paid minutes, desktop control, local models).
         room_name = _job_room_name(ctx) or "unknown"
-        expected_room = _expected_room(cfg, opts)
-        if room_name != expected_room:
-            logger.warning(
-                "Refusing job for room %r: this Antitype serves only room %r.",
-                room_name,
-                expected_room,
-            )
+        if not _room_allowed(cfg, opts, room_name):
+            _warn_foreign_room(cfg, opts, room_name, action="Refusing")
             return
 
         from livekit import rtc
@@ -561,14 +595,7 @@ def _make_spawn_entrypoint(cfg: AntitypeConfig, opts: _SpawnOptions):
         )
         from livekit.plugins import anam, silero
 
-        from antitype.brain import (
-            DEFAULT_CONVERSATION_PERSONA,
-            AntitypeAgent,
-            AntitypeConversationAgent,
-            build_brain_llm,
-            load_persona,
-            run_proactive_updates,
-        )
+        from antitype.brain import build_brain_llm, run_proactive_updates
         from antitype.bus import InMemoryTaskBus
         from antitype.stt import MlxWhisperSTT
         from antitype.voice import QwenLiveKitTTS, wrap_livekit_tts
@@ -597,7 +624,7 @@ def _make_spawn_entrypoint(cfg: AntitypeConfig, opts: _SpawnOptions):
         session: AgentSession | None = None
         killswitch: Any = None
         desktop: Any = None
-        hands_enabled = cfg.hands.enabled
+        hands_on = not opts.no_hands
         anam_api_key = ""
         connected = False
 
@@ -609,17 +636,11 @@ def _make_spawn_entrypoint(cfg: AntitypeConfig, opts: _SpawnOptions):
 
             await ctx.connect()
             connected = True
-            if hands_enabled:
+            if hands_on:
                 bus = InMemoryTaskBus(task=opts.task, status="running", last_step="Starting task")
-
-                # Imported only here: with [hands] enabled = false no desktop/Quartz code is loaded.
-                from antitype.hands import ComputerUseWorker, MacDesktopController, QuartzKillSwitch
-
-                desktop = MacDesktopController(blocked_apps=cfg.safety.blocked_apps)
-                killswitch = QuartzKillSwitch(on_trigger=lambda: (desktop.halt(), bus.halt()))
-                killswitch.start()
+                desktop, killswitch = _start_desktop(cfg, bus)
             else:
-                logger.info("Hands disabled ([hands] enabled = false): conversation only, no desktop control.")
+                logger.info("Hands off ([hands] enabled = false or --no-hands): conversation only.")
                 bus = InMemoryTaskBus(task="", status="idle", last_step="")
 
             async def _forward_bus_events() -> None:
@@ -673,14 +694,9 @@ def _make_spawn_entrypoint(cfg: AntitypeConfig, opts: _SpawnOptions):
                 ),
             )
 
-            metrics_raw = cfg.metrics.jsonl_path.strip()
-            if metrics_raw:
-                from antitype.metrics_log import MetricsJsonlWriter, attach_session_metrics
+            from antitype.metrics_log import attach_configured_metrics
 
-                attach_session_metrics(
-                    session,
-                    MetricsJsonlWriter(cfg.resolve_path(metrics_raw), room=room_name),
-                )
+            attach_configured_metrics(session, cfg, room_name)
 
             @session.on("agent_state_changed")
             def _on_agent_state(ev: object) -> None:
@@ -702,23 +718,9 @@ def _make_spawn_entrypoint(cfg: AntitypeConfig, opts: _SpawnOptions):
                     return
                 raise
 
-            if hands_enabled:
-                brain_agent: Any = AntitypeAgent(
-                    bus=bus,
-                    desktop=desktop,
-                    instructions=load_persona(cfg.resolve_path("data/persona.md")),
-                )
-            else:
-                brain_agent = AntitypeConversationAgent(
-                    instructions=load_persona(
-                        cfg.resolve_path("data/persona_conversation.md"),
-                        default=DEFAULT_CONVERSATION_PERSONA,
-                    ),
-                )
-
             await session.start(
                 room=ctx.room,
-                agent=brain_agent,
+                agent=_make_brain_agent(cfg, bus, desktop, hands_on=hands_on),
                 room_options=room_io.RoomOptions(close_on_disconnect=False),
             )
 
@@ -831,7 +833,7 @@ def _make_spawn_entrypoint(cfg: AntitypeConfig, opts: _SpawnOptions):
                 allow_interruptions=False,
             )
 
-            if hands_enabled and not opts.no_hands:
+            if hands_on:
                 proactive_task = asyncio.create_task(
                     run_proactive_updates(
                         bus=bus,
@@ -840,6 +842,8 @@ def _make_spawn_entrypoint(cfg: AntitypeConfig, opts: _SpawnOptions):
                         stop_event=done_ev,
                     )
                 )
+                from antitype.hands import ComputerUseWorker
+
                 worker = ComputerUseWorker(cfg=cfg.anthropic, desktop=desktop, bus=bus)
                 hands_task = asyncio.create_task(
                     worker.run(max_steps=opts.max_steps, stay_alive_for_redirects=True)
@@ -871,7 +875,7 @@ def _make_spawn_entrypoint(cfg: AntitypeConfig, opts: _SpawnOptions):
                     await session.aclose()
                 except Exception:
                     logger.debug("session.aclose() skipped", exc_info=True)
-            if connected and room_name == expected_room:
+            if connected:
                 try:
                     from livekit import api as lk_api
 
@@ -985,16 +989,15 @@ def _cmd_spawn(
     cleanup_avatar: bool = False,
     camera: str = "0",
     countdown: int = 3,
-    greeting: str = "I'm the clone. And I'll start with my task on this computer now.",
+    greeting: str | None = None,
     no_prewarm: bool = False,
     config_path: Path | None = None,
 ) -> int:
     cfg = load_config(config_path)
-    greeting = _resolve_greeting(cfg, greeting)
+    hands_on = cfg.hands.enabled and not no_hands
+    greeting = _resolve_greeting(greeting, hands_on=hands_on)
 
-    errors, warnings = run_preflight(
-        cfg, snap_avatar=snap_avatar, no_hands=no_hands or not cfg.hands.enabled
-    )
+    errors, warnings = run_preflight(cfg, snap_avatar=snap_avatar, no_hands=not hands_on)
     for w in warnings:
         logger.warning("Preflight: %s", w)
     if errors:
@@ -1025,7 +1028,7 @@ def _cmd_spawn(
     active_room = f"{cfg.livekit.room_name}-{uuid.uuid4().hex[:6]}"
     opts = _SpawnOptions(
         task=task,
-        no_hands=no_hands,
+        no_hands=not hands_on,
         max_steps=max_steps,
         greeting=greeting,
         avatar_id=avatar_id,
@@ -1280,7 +1283,7 @@ def _build_parser() -> argparse.ArgumentParser:
     spawn_p.add_argument("--countdown", type=int, default=3, help="Countdown seconds for --snap-avatar (default: 3).")
     spawn_p.add_argument(
         "--greeting",
-        default=_DEFAULT_GREETING,
+        default=None,
         help="Opening line spoken by the clone when spawned.",
     )
     return parser

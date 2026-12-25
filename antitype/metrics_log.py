@@ -26,6 +26,7 @@ user_state / agent_state   state transitions with timestamps (measure stop-after
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime, timezone
 import json
 import logging
@@ -117,45 +118,54 @@ def _pick(source: Any, names: tuple[str, ...]) -> dict[str, Any]:
 class MetricsJsonlWriter:
     """Append-only JSONL writer. Never raises into the voice pipeline."""
 
-    def __init__(self, path: Path | None, *, room: str = "") -> None:
+    def __init__(self, path: Path, *, room: str = "") -> None:
         self._path = path
         self._room = room
         self._lock = threading.Lock()
         self._warned = False
-        if path is not None:
-            try:
-                path.parent.mkdir(parents=True, exist_ok=True)
-            except OSError as exc:
-                logger.warning("Metrics JSONL disabled: cannot create %s (%s).", path.parent, exc)
-                self._path = None
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self._warn_once(f"cannot create {path.parent} ({exc})")
 
     @property
-    def path(self) -> Path | None:
+    def path(self) -> Path:
         return self._path
 
+    def _warn_once(self, reason: str) -> None:
+        if not self._warned:
+            self._warned = True
+            logger.warning("Metrics JSONL %s: %s; further errors suppressed.", self._path, reason)
+
     def write(self, record_type: str, values: dict[str, Any], *, at: float | None = None) -> None:
-        if self._path is None:
-            return
-        stamp = datetime.fromtimestamp(at if at is not None else time.time(), tz=timezone.utc)
-        record: dict[str, Any] = {"ts": stamp.isoformat(timespec="milliseconds").replace("+00:00", "Z")}
-        if self._room:
-            record["room"] = self._room
-        record["type"] = record_type
-        record["values"] = values
         try:
+            stamp = datetime.fromtimestamp(at if at is not None else time.time(), tz=timezone.utc)
+            record: dict[str, Any] = {"ts": stamp.isoformat(timespec="milliseconds").replace("+00:00", "Z")}
+            if self._room:
+                record["room"] = self._room
+            record["type"] = record_type
+            record["values"] = values
             line = json.dumps(record, separators=(",", ":"), allow_nan=False)
             with self._lock, self._path.open("a", encoding="utf-8") as fh:
                 fh.write(line + "\n")
-        except (OSError, ValueError, TypeError) as exc:
-            if not self._warned:
-                self._warned = True
-                logger.warning("Metrics JSONL write to %s failed (%s); further errors suppressed.", self._path, exc)
+        except Exception as exc:  # noqa: BLE001 - metrics must never break the voice pipeline
+            self._warn_once(f"write failed ({exc})")
+
+
+def _never_raise(handler: Callable[[Any], None]) -> Callable[[Any], None]:
+    """The event emitter re-raises TypeError into the session; metrics must not."""
+
+    def _wrapped(ev: Any) -> None:
+        try:
+            handler(ev)
+        except Exception:  # noqa: BLE001
+            logger.debug("metrics handler %s failed", getattr(handler, "__name__", "?"), exc_info=True)
+
+    return _wrapped
 
 
 def attach_session_metrics(session: Any, writer: MetricsJsonlWriter) -> None:
     """Subscribe `writer` to the AgentSession events that carry latency/interruption data."""
-    if writer.path is None:
-        return
 
     def _on_metrics(ev: Any) -> None:
         metrics = getattr(ev, "metrics", None)
@@ -200,10 +210,20 @@ def attach_session_metrics(session: Any, writer: MetricsJsonlWriter) -> None:
 
         return _on_state
 
-    session.on("metrics_collected", _on_metrics)
-    session.on("conversation_item_added", _on_item)
-    session.on("overlapping_speech", _on_overlap)
-    session.on("agent_false_interruption", _on_false_interruption)
-    session.on("user_state_changed", _state_handler("user_state"))
-    session.on("agent_state_changed", _state_handler("agent_state"))
+    session.on("metrics_collected", _never_raise(_on_metrics))
+    session.on("conversation_item_added", _never_raise(_on_item))
+    session.on("overlapping_speech", _never_raise(_on_overlap))
+    session.on("agent_false_interruption", _never_raise(_on_false_interruption))
+    session.on("user_state_changed", _never_raise(_state_handler("user_state")))
+    session.on("agent_state_changed", _never_raise(_state_handler("agent_state")))
     logger.info("Writing session metrics (JSONL, no content) to %s", writer.path)
+
+
+def attach_configured_metrics(session: Any, cfg: Any, room: str) -> MetricsJsonlWriter | None:
+    """Attach the JSONL writer when `[metrics].jsonl_path` is set; an empty path means off."""
+    raw = cfg.metrics.jsonl_path.strip()
+    if not raw:
+        return None
+    writer = MetricsJsonlWriter(cfg.resolve_path(raw), room=room)
+    attach_session_metrics(session, writer)
+    return writer

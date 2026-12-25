@@ -15,8 +15,9 @@ from livekit.agents.inference.interruption import OverlappingSpeechEvent
 from livekit.agents.metrics.base import AvatarMetrics
 from livekit.agents.voice import events
 
-from antitype.config import load_config
-from antitype.metrics_log import MetricsJsonlWriter, attach_session_metrics
+from antitype.metrics_log import MetricsJsonlWriter, attach_configured_metrics, attach_session_metrics
+
+from _helpers import cfg_from_toml
 
 SECRET = "SECRET-USER-UTTERANCE-do-not-log"
 
@@ -172,26 +173,48 @@ class MetricsJsonlTests(unittest.TestCase):
 
 
 class MetricsDisabledAndFailureTests(unittest.TestCase):
-    def test_disabled_writer_registers_nothing_and_writes_nothing(self) -> None:
+    def test_empty_path_attaches_nothing(self) -> None:
         session = mock.Mock()
-        writer = MetricsJsonlWriter(None)
-        attach_session_metrics(session, writer)
+        with cfg_from_toml('[metrics]\njsonl_path = ""\n') as cfg:
+            self.assertIsNone(attach_configured_metrics(session, cfg, "eval-x-1"))
         session.on.assert_not_called()
-        writer.write("x", {"a": 1})  # no-op, no exception
+
+    def test_configured_path_resolves_against_config_dir_and_registers_handlers(self) -> None:
+        session = mock.Mock()
+        with cfg_from_toml('[metrics]\njsonl_path = "../logs/m.jsonl"\n') as cfg:
+            writer = attach_configured_metrics(session, cfg, "eval-x-1")
+            self.assertEqual(writer.path, cfg.base_dir / "../logs/m.jsonl")
+        self.assertEqual(session.on.call_count, 6)
+        self.assertEqual(
+            {c.args[0] for c in session.on.call_args_list},
+            {
+                "metrics_collected", "conversation_item_added", "overlapping_speech",
+                "agent_false_interruption", "user_state_changed", "agent_state_changed",
+            },
+        )
+
+    def test_default_path_is_under_config_dir(self) -> None:
+        with cfg_from_toml("") as cfg:
+            self.assertEqual(cfg.resolve_path(cfg.metrics.jsonl_path), cfg.base_dir / "data/metrics.jsonl")
 
     def test_unwritable_path_never_raises(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             blocker = Path(tmp) / "file"
             blocker.write_text("x")
-            writer = MetricsJsonlWriter(blocker / "metrics.jsonl")  # parent is a file -> mkdir fails
-            self.assertIsNone(writer.path)
-            writer.write("x", {"a": 1})
-            # write failure after successful init is swallowed too (warning once)
+            with self.assertLogs("antitype.metrics_log", "WARNING"):
+                writer = MetricsJsonlWriter(blocker / "metrics.jsonl")  # parent is a file -> mkdir fails
+            writer.write("x", {"a": 1})  # swallowed, warning only once
             ok = MetricsJsonlWriter(Path(tmp) / "m.jsonl")
             with mock.patch.object(Path, "open", side_effect=PermissionError("nope")):
                 with self.assertLogs("antitype.metrics_log", "WARNING"):
                     ok.write("x", {"a": 1})
                 ok.write("x", {"a": 2})  # second failure is silent
+
+    def test_unrepresentable_timestamp_never_raises(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            writer = MetricsJsonlWriter(Path(tmp) / "m.jsonl")
+            with self.assertLogs("antitype.metrics_log", "WARNING"):
+                writer.write("x", {"a": 1}, at=1e30)  # OverflowError/OSError inside fromtimestamp
 
     def test_nan_values_do_not_break_the_line_format(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -201,24 +224,16 @@ class MetricsDisabledAndFailureTests(unittest.TestCase):
             writer.write("x", {"v": 1.0})
             self.assertEqual(len(_read(path)), 1)
 
+    def test_broken_event_never_propagates_into_the_session(self) -> None:
+        class BrokenEvent:
+            @property
+            def metrics(self):
+                raise TypeError("shape changed in a future livekit-agents")
 
-class MetricsConfigTests(unittest.TestCase):
-    def _cfg(self, toml_text: str):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        p = Path(tmp.name) / "antitype.toml"
-        p.write_text(toml_text, encoding="utf-8")
-        return load_config(p, dotenv_path=Path(tmp.name) / ".missing"), Path(tmp.name).resolve()
-
-    def test_default_path_is_under_config_dir(self) -> None:
-        cfg, root = self._cfg("")
-        self.assertEqual(cfg.resolve_path(cfg.metrics.jsonl_path), root / "data/metrics.jsonl")
-
-    def test_custom_and_disabled(self) -> None:
-        cfg, root = self._cfg('[metrics]\njsonl_path = "../logs/m.jsonl"\n')
-        self.assertEqual(cfg.metrics.jsonl_path, "../logs/m.jsonl")
-        cfg_off, _ = self._cfg('[metrics]\njsonl_path = ""\n')
-        self.assertEqual(cfg_off.metrics.jsonl_path, "")
+        with tempfile.TemporaryDirectory() as tmp:
+            session = FakeSession()
+            attach_session_metrics(session, MetricsJsonlWriter(Path(tmp) / "m.jsonl"))
+            session.emit("metrics_collected", BrokenEvent())  # the emitter re-raises TypeError; we must not
 
 
 if __name__ == "__main__":

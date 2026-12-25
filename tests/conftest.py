@@ -27,8 +27,7 @@ _STUBBED_MODULES = (
 )
 
 
-def _install_stubs() -> list[str]:
-    installed: list[str] = []
+def _install_stubs() -> None:
     for name in _STUBBED_MODULES:
         if name in sys.modules:
             continue
@@ -41,11 +40,7 @@ def _install_stubs() -> list[str]:
         module.__path__ = []  # type: ignore[attr-defined]  # behave like a package
         module.__getattr__ = lambda attr, _n=name: mock.MagicMock(name=f"{_n}.{attr}")  # type: ignore[attr-defined]
         sys.modules[name] = module
-        installed.append(name)
-    return installed
 
 
 if sys.platform != "darwin":
-    STUBBED = _install_stubs()
-else:
-    STUBBED = []
+    _install_stubs()
