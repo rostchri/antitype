@@ -46,6 +46,12 @@ class LockedVersionTests(unittest.TestCase):
         self.assertIsNotNone(match)
         self.assertEqual(importlib.metadata.version("livekit-agents"), match.group(1))
 
+    def test_fork_patchlevel_marker_is_set(self) -> None:
+        # bin/antitype.sh (osx-antitype) refuses to start a build without this exact marker
+        import antitype
+
+        self.assertEqual(antitype.FORK_PATCHLEVEL, "chatroom-eval-1")
+
     def test_rtc_session_accepts_agent_name_and_on_request(self) -> None:
         params = inspect.signature(AgentServer.rtc_session).parameters
         self.assertIn("agent_name", params)
