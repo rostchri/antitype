@@ -648,6 +648,15 @@ def _make_spawn_entrypoint(cfg: AntitypeConfig, opts: _SpawnOptions):
                 ),
             )
 
+            metrics_raw = cfg.metrics.jsonl_path.strip()
+            if metrics_raw:
+                from antitype.metrics_log import MetricsJsonlWriter, attach_session_metrics
+
+                attach_session_metrics(
+                    session,
+                    MetricsJsonlWriter(cfg.resolve_path(metrics_raw), room=room_name),
+                )
+
             @session.on("agent_state_changed")
             def _on_agent_state(ev: object) -> None:
                 if getattr(ev, "new_state", None) == "speaking":

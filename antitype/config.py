@@ -77,6 +77,13 @@ class SafetyConfig:
 
 
 @dataclass(frozen=True)
+class MetricsConfig:
+    # JSON Lines file for AgentSession latency/interruption metrics (no audio/text content).
+    # Relative paths resolve against the config dir. Empty string disables the file.
+    jsonl_path: str = "data/metrics.jsonl"
+
+
+@dataclass(frozen=True)
 class AntitypeConfig:
     livekit: LiveKitConfig
     anthropic: AnthropicConfig
@@ -85,6 +92,7 @@ class AntitypeConfig:
     avatar: AvatarConfig
     ui: UiConfig
     safety: SafetyConfig
+    metrics: MetricsConfig = field(default_factory=MetricsConfig)
     base_dir: Path = field(default_factory=lambda: Path.cwd())
     config_path: Path = field(default_factory=lambda: Path("antitype.toml"))
 
@@ -185,6 +193,7 @@ def load_config(
         avatar=_build_section(AvatarConfig, "avatar", raw.get("avatar", {})),
         ui=_build_section(UiConfig, "ui", raw.get("ui", {})),
         safety=_build_section(SafetyConfig, "safety", raw.get("safety", {})),
+        metrics=_build_section(MetricsConfig, "metrics", raw.get("metrics", {})),
         base_dir=base_dir,
         config_path=resolved_cfg.resolve(),
     )

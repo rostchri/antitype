@@ -40,3 +40,7 @@ show_hud = true
 
 [safety]
 blocked_apps = ["1Password", "Keychain Access"]
+
+[metrics]
+# AgentSession latency/interruption metrics as JSON Lines (timings only, no audio/text). "" = off.
+jsonl_path = "data/metrics.jsonl"
