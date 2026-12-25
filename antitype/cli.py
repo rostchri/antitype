@@ -35,6 +35,9 @@ class _SpawnOptions:
     prewarmed_synth: Any = None
     prewarmed_vad: Any = None
     stt_prewarmed: bool = False
+    # Exact LiveKit room this process serves (set by _cmd_spawn). Jobs for any other room are
+    # refused. Empty = fall back to cfg.livekit.room_name.
+    room_name: str = ""
 
 
 def _inspect_voice_ref(wav_path: Path, expected_sr: int) -> tuple[bool, bool, str]:
@@ -478,9 +481,60 @@ def _build_anam_persona_config(cfg: AntitypeConfig, *, avatar_id: str):
     )
 
 
+def _expected_room(cfg: AntitypeConfig, opts: _SpawnOptions) -> str:
+    return opts.room_name or cfg.livekit.room_name
+
+
+def _job_room_name(job_like: Any) -> str:
+    """Room name of a JobContext (ctx.job.room.name, else ctx.room.name) or JobRequest (.room.name)."""
+    for path in (("job", "room", "name"), ("room", "name")):
+        obj: Any = job_like
+        for attr in path:
+            obj = getattr(obj, attr, None)
+        if isinstance(obj, str) and obj:
+            return obj
+    return ""
+
+
+def _make_job_request_handler(cfg: AntitypeConfig, opts: _SpawnOptions):
+    """`on_request` callback for AgentServer.rtc_session: accept only the room we own.
+
+    Runs before a job is accepted, so nothing (Anam, models, desktop) is started for foreign rooms.
+    """
+
+    async def _on_request(req) -> None:
+        expected = _expected_room(cfg, opts)
+        room = _job_room_name(req)
+        if room != expected:
+            logger.warning(
+                "Rejecting job %s for room %r (agent_name=%r): this Antitype serves only room %r.",
+                getattr(req, "id", "?"),
+                room,
+                getattr(req, "agent_name", ""),
+                expected,
+            )
+            await req.reject()
+            return
+        await req.accept()
+
+    return _on_request
+
+
 def _make_spawn_entrypoint(cfg: AntitypeConfig, opts: _SpawnOptions):
     async def _spawn_entrypoint(ctx) -> None:
         global _ACTIVE_ROOM
+        # Room guard FIRST: a job for any room other than ours must not start anything
+        # (Anam avatar = paid minutes, desktop control, local models).
+        room_name = _job_room_name(ctx) or "unknown"
+        expected_room = _expected_room(cfg, opts)
+        if room_name != expected_room:
+            logger.warning(
+                "Refusing job for room %r: this Antitype serves only room %r.",
+                room_name,
+                expected_room,
+            )
+            return
+
         from livekit import rtc
         from livekit.agents import AgentSession, stt
         from livekit.agents._exceptions import APIStatusError
@@ -503,7 +557,6 @@ def _make_spawn_entrypoint(cfg: AntitypeConfig, opts: _SpawnOptions):
         from antitype.stt import MlxWhisperSTT
         from antitype.voice import QwenLiveKitTTS, wrap_livekit_tts
 
-        room_name = getattr(getattr(ctx, "room", None), "name", "unknown")
         with _ACTIVE_ROOM_LOCK:
             if _ACTIVE_ROOM is not None:
                 if _ACTIVE_ROOM == room_name:
@@ -774,7 +827,7 @@ def _make_spawn_entrypoint(cfg: AntitypeConfig, opts: _SpawnOptions):
                     await session.aclose()
                 except Exception:
                     logger.debug("session.aclose() skipped", exc_info=True)
-            if connected:
+            if connected and room_name == expected_room:
                 try:
                     from livekit import api as lk_api
 
@@ -930,6 +983,7 @@ def _cmd_spawn(
         greeting=greeting,
         avatar_id=avatar_id,
         ephemeral_avatar_id=ephemeral_avatar_id,
+        room_name=active_room,
     )
 
     # Register all LiveKit plugins on the main thread before JobExecutorType.THREAD runs.
@@ -1005,7 +1059,13 @@ def _cmd_spawn(
                 num_idle_processes=0,
                 load_threshold=float("inf"),
             )
-            server.rtc_session()(_make_spawn_entrypoint(cfg, opts))
+            # Explicit dispatch: register under cfg.livekit.agent_name (never the empty/automatic
+            # name) and refuse jobs for rooms other than active_room.
+            server.rtc_session(
+                _make_spawn_entrypoint(cfg, opts),
+                agent_name=cfg.livekit.agent_name,
+                on_request=_make_job_request_handler(cfg, opts),
+            )
 
             main_task = asyncio.current_task()
             closing = False

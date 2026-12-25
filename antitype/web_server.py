@@ -115,7 +115,9 @@ def create_web_app(
             .with_name(name)
             .with_grants(grants)
             .with_room_config(
-                lk_api.RoomConfiguration(agents=[lk_api.RoomAgentDispatch()])
+                lk_api.RoomConfiguration(
+                    agents=[lk_api.RoomAgentDispatch(agent_name=cfg.livekit.agent_name)]
+                )
             )
             .to_jwt()
         )

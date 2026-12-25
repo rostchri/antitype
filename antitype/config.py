@@ -20,6 +20,10 @@ class LiveKitConfig:
     api_key_env: str = "LIVEKIT_API_KEY"
     api_secret_env: str = "LIVEKIT_API_SECRET"
     room_name: str = "antitype-demo"
+    # Name under which the agent registers with the LiveKit server. Explicit dispatch: the agent
+    # only joins rooms whose access token requests this name (web_server /api/token). Must not be
+    # empty -- an empty name means automatic dispatch into EVERY new room of the server.
+    agent_name: str = "antitype"
 
 
 @dataclass(frozen=True)
@@ -168,8 +172,13 @@ def load_config(
     resolved_dotenv = dotenv_path if dotenv_path is not None else (base_dir / ".env")
     load_dotenv_file(resolved_dotenv)
     raw = tomllib.loads(resolved_cfg.read_text(encoding="utf-8"))
+    livekit = _build_section(LiveKitConfig, "livekit", raw.get("livekit", {}))
+    if not str(livekit.agent_name).strip():
+        raise ValueError(
+            "[livekit].agent_name must not be empty (empty = automatic dispatch into every room)."
+        )
     return AntitypeConfig(
-        livekit=_build_section(LiveKitConfig, "livekit", raw.get("livekit", {})),
+        livekit=livekit,
         anthropic=_build_section(AnthropicConfig, "anthropic", raw.get("anthropic", {})),
         voice=_build_section(VoiceConfig, "voice", raw.get("voice", {})),
         stt=_build_section(SttConfig, "stt", raw.get("stt", {})),

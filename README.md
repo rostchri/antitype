@@ -65,3 +65,8 @@ uv run antitype spawn --task "Open TextEdit and draft a short coffee-break summa
 - `/api/token` requires the per-session bearer/query token (`?k=<token>` or `ANTITYPE_WEB_TOKEN`) and is locked to the active LiveKit room. Never share tunnel URLs with `?k=` publicly while desktop control is enabled.
 - Press **`Cmd+Shift+Esc`** anywhere on macOS to immediately halt all desktop input (runs on an independent Quartz OS thread outside `asyncio`).
 - Apps listed in `[safety].blocked_apps` in `antitype.toml` (e.g. `1Password`, `Keychain Access`) are refused automatically for both desktop input and screen capture.
+
+## Fork: self-hosted LiveKit (`chatroom-eval` branch)
+- **Explicit dispatch:** the agent registers as `[livekit].agent_name` (default `antitype`, must not be empty) instead of using automatic dispatch. `/api/token` requests exactly this agent, so the agent only joins rooms opened through its own /stage or /phone token and not every new room of a shared LiveKit server.
+- **Room guard:** `spawn` serves exactly one room (`[livekit].room_name` plus a random suffix, printed at startup). Jobs for any other room are rejected in `on_request` and again at the top of the entrypoint, before Anam, the local models or desktop control start. Only that room is ever deleted on teardown.
+- Prefix `room_name` with something your server operator can filter on (e.g. `eval-`) when sharing a LiveKit server.

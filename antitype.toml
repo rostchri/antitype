@@ -3,6 +3,7 @@ url_env = "LIVEKIT_URL"          # Public LiveKit Cloud wss:// URL (EU region)
 api_key_env = "LIVEKIT_API_KEY"
 api_secret_env = "LIVEKIT_API_SECRET"
 room_name = "antitype-demo"
+agent_name = "antitype"           # explicit dispatch: only tokens requesting this name start the agent
 
 [anthropic]
 api_key_env = "ANTHROPIC_API_KEY"
