@@ -10,11 +10,38 @@ import tempfile
 import threading
 import time
 
+import unicodedata
+
 import AppKit
 import ApplicationServices
 import Quartz
 
 logger = logging.getLogger(__name__)
+
+# macOS localizedName can carry invisible formatting characters: the German System Settings is
+# "System\u00adeinstellungen" (soft hyphen), Apple Account uses a no-break space. A plain string compare
+# against "Systemeinstellungen" then never matches and the blocked-app guard silently lets input through.
+_INVISIBLE = dict.fromkeys(map(ord, "\u00ad\u200b\u200c\u200d\u2060\ufeff"), None)
+
+
+def normalize_app_name(name: str) -> str:
+    """Canonical form for blocked-app matching: NFKC, invisible format chars removed, casefolded."""
+    s = unicodedata.normalize("NFKC", name).translate(_INVISIBLE)
+    return " ".join(s.split()).casefold()
+
+
+def is_blocked(name: str, bundle_id: str, blocked: set[str]) -> bool:
+    """True if the app matches a blocked entry by normalized name or by bundle id (incl. sub-bundles).
+
+    Entries containing a dot are treated as bundle identifiers: "com.apple.systempreferences" also covers
+    "com.apple.systempreferences.GeneralSettings" (System Settings panes run as extensions).
+    """
+    if normalize_app_name(name) in blocked:
+        return True
+    bid = bundle_id.casefold()
+    return bool(bid) and any(
+        "." in entry and (bid == entry or bid.startswith(entry + ".")) for entry in blocked
+    )
 
 
 class DesktopHaltedError(RuntimeError):
@@ -74,7 +101,9 @@ class MacDesktopController:
         max_width: int = 1280,
         smooth_cursor: bool = True,
     ) -> None:
-        self._blocked_apps = {a.strip().lower() for a in (blocked_apps or []) if a.strip()}
+        self._blocked_apps = {
+            normalize_app_name(a) for a in (blocked_apps or []) if normalize_app_name(a)
+        }
         self._max_width = max_width
         self._smooth_cursor = smooth_cursor
         self._halted = threading.Event()
@@ -143,10 +172,12 @@ class MacDesktopController:
     def _guard(self) -> str:
         if self._halted.is_set():
             raise DesktopHaltedError("Desktop input halted by emergency kill-switch.")
-        front = self.active_app()
-        if front.strip().lower() in self._blocked_apps:
+        app = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()
+        front = str(app.localizedName()) if app is not None else ""
+        bundle_id = str(app.bundleIdentifier() or "") if app is not None else ""
+        if is_blocked(front, bundle_id, self._blocked_apps):
             raise BlockedAppError(
-                f"Blocked app {front!r} is frontmost; refusing desktop input."
+                f"Blocked app {front!r} ({bundle_id}) is frontmost; refusing desktop input."
             )
         return front
 
