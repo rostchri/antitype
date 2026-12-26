@@ -165,20 +165,75 @@ class MacDesktopController:
     def halt(self) -> None:
         self._halted.set()
 
-    def active_app(self) -> str:
-        app = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()
-        return str(app.localizedName()) if app is not None else ""
+    @staticmethod
+    def _app_info(pid: int) -> tuple[str, str]:
+        app = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(int(pid))
+        if app is None:
+            return ("", "")
+        return (str(app.localizedName() or ""), str(app.bundleIdentifier() or ""))
 
-    def _guard(self) -> str:
+    @staticmethod
+    def _onscreen_windows() -> list:
+        return list(
+            Quartz.CGWindowListCopyWindowInfo(
+                Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements,
+                Quartz.kCGNullWindowID,
+            )
+            or []
+        )
+
+    def _frontmost(self) -> tuple[str, str]:
+        """(name, bundle id) of the frontmost app.
+
+        NOT NSWorkspace.frontmostApplication(): without an AppKit run loop in this process it keeps the
+        value from its first call (verified 26.12.2026: Safari in front, NSWorkspace still said Finder), so
+        the blocked-app guard never saw app switches. The window list is queried live: the first on-screen
+        normal-layer window (front-to-back order) belongs to the frontmost app.
+        """
+        for w in self._onscreen_windows():
+            if w.get(Quartz.kCGWindowLayer) == 0 and w.get(Quartz.kCGWindowOwnerPID):
+                return self._app_info(w[Quartz.kCGWindowOwnerPID])
+        app = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()
+        if app is None:
+            return ("", "")
+        return (str(app.localizedName() or ""), str(app.bundleIdentifier() or ""))
+
+    def _owner_at(self, lx: float, ly: float) -> tuple[str, str]:
+        """(name, bundle id) of the app owning the topmost normal window under a logical screen point.
+
+        Only layer 0 counts: the Dock keeps a full-screen, mostly transparent overlay on a higher layer
+        (layer 20 on macOS 27), which would otherwise "own" every point and hide the real target app.
+        """
+        for w in self._onscreen_windows():
+            if w.get(Quartz.kCGWindowLayer) != 0:
+                continue
+            b = w.get(Quartz.kCGWindowBounds) or {}
+            x, y = float(b.get("X", 0)), float(b.get("Y", 0))
+            if x <= lx < x + float(b.get("Width", 0)) and y <= ly < y + float(b.get("Height", 0)):
+                pid = w.get(Quartz.kCGWindowOwnerPID)
+                if pid:
+                    return self._app_info(pid)
+        return ("", "")
+
+    def active_app(self) -> str:
+        return self._frontmost()[0]
+
+    def _guard(self, point: tuple[float, float] | None = None) -> str:
         if self._halted.is_set():
             raise DesktopHaltedError("Desktop input halted by emergency kill-switch.")
-        app = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()
-        front = str(app.localizedName()) if app is not None else ""
-        bundle_id = str(app.bundleIdentifier() or "") if app is not None else ""
+        front, bundle_id = self._frontmost()
         if is_blocked(front, bundle_id, self._blocked_apps):
             raise BlockedAppError(
                 f"Blocked app {front!r} ({bundle_id}) is frontmost; refusing desktop input."
             )
+        if point is not None:
+            # A click can land in a visible window of a blocked app that is not frontmost (and would
+            # bring it to the front). Check the window under the target point as well.
+            owner, owner_bid = self._owner_at(*point)
+            if is_blocked(owner, owner_bid, self._blocked_apps):
+                raise BlockedAppError(
+                    f"Target point lies in blocked app {owner!r} ({owner_bid}); refusing desktop input."
+                )
         return front
 
     def _to_logical(self, x: int, y: int) -> tuple[float, float]:
@@ -357,8 +412,8 @@ class MacDesktopController:
         self._guard()
         if x is None or y is None:
             x, y = self.cursor_position()
-        else:
-            self.move(x, y)
+        self._guard(self._to_logical(x, y))
+        self.move(x, y)
         pt = self._to_logical(x, y)
         ev = Quartz.CGEventCreateMouseEvent(
             self._event_source, Quartz.kCGEventLeftMouseDown, pt, Quartz.kCGMouseButtonLeft
@@ -388,6 +443,7 @@ class MacDesktopController:
         if x is None or y is None:
             x, y = self.cursor_position()
         pt = self._to_logical(x, y)
+        self._guard(pt)
         btn = button.lower()
         if btn == "right":
             down_t, up_t, cg_btn = (
@@ -412,7 +468,7 @@ class MacDesktopController:
         time.sleep(0.03)
         count = 2 if double else max(1, clicks)
         for i in range(1, count + 1):
-            self._guard()
+            self._guard(pt)
             ev_down = Quartz.CGEventCreateMouseEvent(self._event_source, down_t, pt, cg_btn)
             ev_up = Quartz.CGEventCreateMouseEvent(self._event_source, up_t, pt, cg_btn)
             if count > 1:
@@ -428,6 +484,8 @@ class MacDesktopController:
         self._guard()
         p1 = self._to_logical(x1, y1)
         p2 = self._to_logical(x2, y2)
+        self._guard(p1)
+        self._guard(p2)
         self.move(x1, y1)
         time.sleep(0.03)
         ev_down = Quartz.CGEventCreateMouseEvent(
@@ -532,9 +590,13 @@ class MacDesktopController:
         self, x: int | None = None, y: int | None = None, dx: int = 0, dy: int = 0
     ) -> None:
         self._guard()
-        if x is not None and y is not None:
+        if x is None or y is None:
+            x, y = self.cursor_position()
+        else:
+            self._guard(self._to_logical(x, y))
             self.move(x, y)
             time.sleep(0.02)
+        self._guard(self._to_logical(x, y))
         ev = Quartz.CGEventCreateScrollWheelEvent(
             self._event_source, Quartz.kCGScrollEventUnitLine, 2, int(dy), int(dx)
         )
